@@ -19,6 +19,8 @@ const elements = {
   logsBtn: document.getElementById('logsBtn'),
   clearBtn: document.getElementById('clearBtn'),
   output: document.getElementById('output'),
+  busyIndicator: document.getElementById('busyIndicator'),
+  busyText: document.getElementById('busyText'),
   fixDirectoryCheck: document.getElementById('fixDirectoryCheck'),
   stopOnCloseCheck: document.getElementById('stopOnCloseCheck')
 };
@@ -36,9 +38,48 @@ function appendOutput(message, type = 'info') {
   span.className = className;
   span.textContent = `[${timestamp}] ${prefix} ${message}\n`;
 
-  elements.output.appendChild(span);
-  elements.output.scrollTop = elements.output.scrollHeight;
+  // Only auto-scroll when the user is already at (or near) the bottom,
+  // so scrolling back through long logs isn't interrupted.
+  const box = elements.output;
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  box.appendChild(span);
+  if (atBottom) box.scrollTop = box.scrollHeight;
 }
+
+// ---------------------------------------------------------------------------
+// Live command output (Start / Stop / Restart / Pull)
+// ---------------------------------------------------------------------------
+// Pull progress lines look like " 40748add9f4f Downloading 6.443MB". Each layer
+// gets one line in the box that is updated in place instead of adding hundreds.
+const LAYER_RE = /^\s*([0-9a-f]{12})\s+(.*)$/;
+let layerLines = new Map();
+
+function resetLiveOutput() {
+  layerLines = new Map();
+}
+
+function appendLiveLine(line) {
+  const box = elements.output;
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+
+  const layer = line.match(LAYER_RE);
+  let span = layer && layerLines.get(layer[1]);
+  if (!span) {
+    span = document.createElement('span');
+    box.appendChild(span);
+    if (layer) layerLines.set(layer[1], span);
+  }
+  span.className = /error|denied|failed|unauthorized/i.test(line)
+    ? 'error-msg'
+    : /\b(Pulled|Started|Running|Healthy|Created|Stopped|Removed|Pull complete|Already exists)\b/.test(line)
+      ? 'success-msg'
+      : '';
+  span.textContent = `    ${line.trim()}\n`;
+
+  if (atBottom) box.scrollTop = box.scrollHeight;
+}
+
+window.electronAPI.onCommandOutput(({ line }) => appendLiveLine(line));
 
 function clearOutput() {
   elements.output.innerHTML = '';
@@ -50,6 +91,59 @@ function setButtonsDisabled(disabled) {
     elements.statusBtn, elements.logsBtn, elements.selectDirBtn,
     elements.composeSelect, elements.envSelect
   ].forEach(el => { el.disabled = disabled; });
+}
+
+// ---------------------------------------------------------------------------
+// Loading / busy state
+// ---------------------------------------------------------------------------
+// Tasks can nest (e.g. Start -> Status), so keep a stack of running tasks.
+const busyTasks = [];
+let busyTimer = null;
+
+function renderBusy() {
+  const task = busyTasks[busyTasks.length - 1];
+  if (!task) {
+    elements.busyIndicator.classList.remove('active');
+    clearInterval(busyTimer);
+    busyTimer = null;
+    return;
+  }
+  const secs = Math.floor((Date.now() - busyTasks[0].startedAt) / 1000);
+  elements.busyText.textContent = secs > 0 ? `${task.label} (${secs}s)` : task.label;
+  elements.busyIndicator.classList.add('active');
+}
+
+// Show a spinner on `button` and the busy indicator until the returned function is called
+function startBusy(label, button) {
+  const task = { label, button, startedAt: Date.now() };
+  busyTasks.push(task);
+
+  if (button && !button.dataset.label) {
+    button.dataset.label = button.textContent;
+    button.classList.add('is-loading');
+    button.textContent = '';
+    const spinner = document.createElement('span');
+    spinner.className = 'loading';
+    button.append(spinner, ' ', button.dataset.label);
+  } else {
+    task.button = null; // button already showing a spinner from an outer task
+  }
+
+  setButtonsDisabled(true);
+  renderBusy();
+  if (!busyTimer) busyTimer = setInterval(renderBusy, 1000);
+
+  return function endBusy() {
+    const i = busyTasks.indexOf(task);
+    if (i !== -1) busyTasks.splice(i, 1);
+    if (task.button) {
+      task.button.textContent = task.button.dataset.label;
+      delete task.button.dataset.label;
+      task.button.classList.remove('is-loading');
+    }
+    if (busyTasks.length === 0) setButtonsDisabled(false);
+    renderBusy();
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -114,7 +208,15 @@ async function applyScan(scan, preferred = {}) {
 
 async function loadServices() {
   if (!project) return;
+  const endBusy = startBusy('Loading services...');
+  try {
+    await loadServicesInner();
+  } finally {
+    endBusy();
+  }
+}
 
+async function loadServicesInner() {
   services = [];
   elements.serviceSelect.innerHTML = '<option value="">All Services</option>';
 
@@ -201,11 +303,12 @@ elements.envSelect.addEventListener('change', async () => {
 });
 
 // Run a compose action with consistent UI feedback
-async function runAction({ start, done, call, after }) {
+async function runAction({ start, done, call, after, button, busyLabel }) {
   if (!project) return;
 
-  setButtonsDisabled(true);
+  const endBusy = startBusy(busyLabel || start, button);
   appendOutput(start);
+  resetLiveOutput();
   try {
     const result = await call();
     if (result.success) {
@@ -218,11 +321,13 @@ async function runAction({ start, done, call, after }) {
   } catch (error) {
     appendOutput(`Error: ${error.message || error}`, 'error');
   } finally {
-    setButtonsDisabled(false);
+    endBusy();
   }
 }
 
 elements.upBtn.addEventListener('click', () => runAction({
+  button: elements.upBtn,
+  busyLabel: 'Starting services...',
   start: `Starting services from ${project?.composeFile}...`,
   done: 'Services started successfully!',
   call: () => window.electronAPI.dockerUp(project),
@@ -230,12 +335,16 @@ elements.upBtn.addEventListener('click', () => runAction({
 }));
 
 elements.downBtn.addEventListener('click', () => runAction({
+  button: elements.downBtn,
+  busyLabel: 'Stopping services...',
   start: 'Stopping services...',
   done: 'Services stopped successfully!',
   call: () => window.electronAPI.dockerDown(project)
 }));
 
 elements.restartBtn.addEventListener('click', () => runAction({
+  button: elements.restartBtn,
+  busyLabel: 'Restarting services...',
   start: 'Restarting services...',
   done: 'Services restarted successfully!',
   call: () => window.electronAPI.dockerRestart(project),
@@ -243,6 +352,8 @@ elements.restartBtn.addEventListener('click', () => runAction({
 }));
 
 elements.pullBtn.addEventListener('click', () => runAction({
+  button: elements.pullBtn,
+  busyLabel: 'Pulling images...',
   start: `Pulling latest images for ${project?.composeFile}...`,
   done: 'Images pulled successfully!',
   call: () => window.electronAPI.dockerPull(project),
@@ -254,7 +365,7 @@ elements.statusBtn.addEventListener('click', checkStatus);
 async function checkStatus() {
   if (!project) return;
 
-  setButtonsDisabled(true);
+  const endBusy = startBusy('Checking status...', elements.statusBtn);
   appendOutput('Checking service status...');
   try {
     const result = await window.electronAPI.dockerStatus(project);
@@ -264,8 +375,10 @@ async function checkStatus() {
     } else {
       appendOutput(`Error: ${result.error}`, 'error');
     }
+  } catch (error) {
+    appendOutput(`Error: ${error.message || error}`, 'error');
   } finally {
-    setButtonsDisabled(false);
+    endBusy();
   }
 }
 
@@ -273,6 +386,8 @@ elements.logsBtn.addEventListener('click', () => {
   const service = elements.serviceSelect.value;
   const serviceText = service ? ` for ${service}` : '';
   return runAction({
+    button: elements.logsBtn,
+    busyLabel: 'Fetching logs...',
     start: `Fetching logs${serviceText}...`,
     done: `Logs${serviceText}:`,
     call: () => window.electronAPI.dockerLogs(project, service)

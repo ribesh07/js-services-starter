@@ -251,6 +251,65 @@ async function runCompose(project, subArgs) {
   });
 }
 
+// Strip ANSI colour / cursor codes
+const ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]/g;
+
+// Run a compose sub-command and stream every output line to `sender`
+// (renderer webContents) as it happens, via the 'command-output' channel.
+async function runComposeStreaming(project, subArgs, sender) {
+  const { bin, args, cwd } = await buildCommand(project, subArgs);
+
+  return new Promise((resolve) => {
+    const child = spawn(bin, args, { cwd });
+    const tail = []; // last lines, used as the error message on failure
+    const buffers = { stdout: '', stderr: '' };
+
+    const emit = (line, stream) => {
+      line = line.replace(ANSI_RE, '').replace(/\s+$/, '');
+      if (!line.trim()) return;
+      tail.push(line);
+      if (tail.length > 20) tail.shift();
+      if (!sender.isDestroyed()) sender.send('command-output', { line, stream });
+    };
+
+    const onData = (stream) => (chunk) => {
+      buffers[stream] += chunk.toString();
+      const lines = buffers[stream].split(/\r\n|\n|\r/);
+      buffers[stream] = lines.pop(); // keep incomplete last line
+      lines.forEach(l => emit(l, stream));
+    };
+
+    child.stdout.on('data', onData('stdout'));
+    child.stderr.on('data', onData('stderr'));
+
+    child.on('error', (error) => {
+      resolve({ success: false, error: error.message });
+    });
+
+    child.on('close', (code) => {
+      emit(buffers.stdout, 'stdout');
+      emit(buffers.stderr, 'stderr');
+      if (code === 0) {
+        resolve({ success: true });
+      } else {
+        const errLines = tail.filter(l => /error|denied|not found|failed|unauthorized/i.test(l));
+        resolve({
+          success: false,
+          error: (errLines.length ? errLines : tail.slice(-3)).join('\n') || `exited with code ${code}`
+        });
+      }
+    });
+  });
+}
+
+async function streamingHandler(event, project, subArgs) {
+  try {
+    return await runComposeStreaming(project, subArgs, event.sender);
+  } catch (error) {
+    return { success: false, error: error.message || String(error) };
+  }
+}
+
 function projectFromConfig() {
   if (!config.dockerDirectory || !config.composeFile) return null;
   return {
@@ -303,13 +362,13 @@ ipcMain.handle('scan-directory', async (event, dirPath) => {
   return scanDirectory(dirPath);
 });
 
-ipcMain.handle('docker-up', (event, project) => composeHandler(project, ['up', '-d']));
+ipcMain.handle('docker-up', (event, project) => streamingHandler(event, project, ['up', '-d']));
 
-ipcMain.handle('docker-down', (event, project) => composeHandler(project, ['down']));
+ipcMain.handle('docker-down', (event, project) => streamingHandler(event, project, ['down']));
 
-ipcMain.handle('docker-restart', (event, project) => composeHandler(project, ['restart']));
+ipcMain.handle('docker-restart', (event, project) => streamingHandler(event, project, ['restart']));
 
-ipcMain.handle('docker-pull', (event, project) => composeHandler(project, ['pull']));
+ipcMain.handle('docker-pull', (event, project) => streamingHandler(event, project, ['pull']));
 
 ipcMain.handle('docker-status', (event, project) => composeHandler(project, ['ps', '-a']));
 

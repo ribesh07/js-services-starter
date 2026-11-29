@@ -17,5 +17,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getServices: (project) => ipcRenderer.invoke('get-services', project),
   openLogWindow: () => ipcRenderer.send('open-log-window'),
   onLogData: (callback) => ipcRenderer.on('log-data', (event, data) => callback(data)),
+  // Live output lines from Start / Stop / Restart / Pull: { line, stream }
+  onCommandOutput: (callback) => ipcRenderer.on('command-output', (event, data) => callback(data)),
   onLogEnd: (callback) => ipcRenderer.on('log-end', (event, code) => callback(code))
 });

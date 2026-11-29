@@ -227,8 +227,10 @@
     }
 
     .output-box {
-      flex: 1;
-      min-height: 0;
+      /* Fixed-but-flexible size: follows the window height, never grows with content */
+      flex: none;
+      height: clamp(260px, 50vh, 1000px);
+      width: 100%;
       background: #1e1e1e;
       color: #d4d4d4;
       padding: clamp(14px, 1vw, 22px);
@@ -238,14 +240,22 @@
       font-size: clamp(12px, 0.8vw, 15px);
       line-height: 1.6;
 
-
+      /* Logs scroll inside the box on both axes */
       overflow: auto;
-  white-space: pre;
-  word-break: normal;
+      white-space: pre;
+      word-break: normal;
+      overflow-wrap: normal;
+    }
+
+    .output-box > span {
+      display: block;
+      width: max-content;
+      min-width: 100%;
     }
 
     .output-box::-webkit-scrollbar {
       width: 10px;
+      height: 10px;
     }
 
     .output-box::-webkit-scrollbar-track {
@@ -255,6 +265,54 @@
     .output-box::-webkit-scrollbar-thumb {
       background: #555;
       border-radius: 6px;
+    }
+
+    .output-box::-webkit-scrollbar-corner {
+      background: #2d2d2d;
+    }
+
+    .output-box .error-msg { color: #fc8181; }
+    .output-box .success-msg { color: #68d391; }
+
+    .status-header-left {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      min-width: 0;
+    }
+
+    .busy-indicator {
+      display: none;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: #ebf4ff;
+      color: #434190;
+      font-size: clamp(12px, 0.8vw, 14px);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .busy-indicator.active {
+      display: inline-flex;
+    }
+
+    .busy-indicator .loading {
+      margin-left: 0;
+    }
+
+    button .loading {
+      width: 12px;
+      height: 12px;
+      border-color: rgba(255,255,255,0.4);
+      border-top-color: white;
+      vertical-align: -2px;
+    }
+
+    button.is-loading {
+      opacity: 0.85 !important;
+      cursor: progress !important;
     }
 
     .loading {
@@ -359,7 +417,13 @@
 
     <div class="status-section">
       <div class="status-header">
-        <h2>Output</h2>
+        <div class="status-header-left">
+          <h2>Output</h2>
+          <span class="busy-indicator" id="busyIndicator" role="status" aria-live="polite">
+            <span class="loading"></span>
+            <span id="busyText">Working...</span>
+          </span>
+        </div>
         <button class="btn-secondary" id="clearBtn">Clear</button>
       </div>
 
