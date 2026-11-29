@@ -107,6 +107,31 @@
       white-space: nowrap;
     }
 
+    .file-pickers {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+      margin-top: 14px;
+    }
+
+    .file-picker label {
+      display: block;
+      margin-bottom: 6px;
+      font-size: clamp(12px, 0.8vw, 14px);
+      font-weight: 600;
+      color: #333;
+    }
+
+    .file-picker select {
+      width: 100%;
+      padding: clamp(8px, 0.7vw, 12px);
+      border: 1px solid #ddd;
+      border-radius: 8px;
+      font-family: Consolas, monospace;
+      font-size: clamp(12px, 0.8vw, 14px);
+      background: white;
+    }
+
     .setting-item {
       margin-bottom: 12px;
     }
@@ -285,6 +310,17 @@
         <div class="path-display" id="currentPath">No directory selected</div>
         <button class="btn-primary" id="selectDirBtn">Browse...</button>
       </div>
+
+      <div class="file-pickers" id="filePickers" style="display:none;">
+        <div class="file-picker">
+          <label for="composeSelect">Compose file</label>
+          <select id="composeSelect"></select>
+        </div>
+        <div class="file-picker">
+          <label for="envSelect">Env file</label>
+          <select id="envSelect"></select>
+        </div>
+      </div>
     </div>
 
     <div class="settings-section">
@@ -328,7 +364,7 @@
       </div>
 
       <div class="output-box" id="output">
-Ready. Select a directory containing docker-compose.yml to begin.
+Ready. Select a directory containing a docker-compose / compose .yml or .yaml file to begin.
       </div>
     </div>
   </div>

@@ -1,5 +1,5 @@
-const { app, BrowserWindow, ipcMain } = require('electron');
-const { exec } = require('child_process');
+const { app, BrowserWindow, ipcMain, dialog } = require('electron');
+const { execFile, spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 
@@ -8,15 +8,20 @@ let logWindow = null;
 let configPath = path.join(app.getPath('userData'), 'config.json');
 let config = {
   dockerDirectory: null,
+  composeFile: null,
+  envFile: null,
   stopOnClose: false
 };
+let isQuitting = false;
+// Project currently loaded in the UI (may differ from the remembered one)
+let activeProject = null;
 
 // Load config
 function loadConfig() {
   try {
     if (fs.existsSync(configPath)) {
       const data = fs.readFileSync(configPath, 'utf8');
-      config = JSON.parse(data);
+      config = { ...config, ...JSON.parse(data) };
     }
   } catch (error) {
     console.error('Error loading config:', error);
@@ -34,9 +39,10 @@ function saveConfig() {
 
 // Stop containers if configured
 async function stopContainersOnClose() {
-  if (config.stopOnClose && config.dockerDirectory) {
+  const project = activeProject || projectFromConfig();
+  if (config.stopOnClose && project) {
     try {
-      await executeDockerCommand('docker-compose down', config.dockerDirectory);
+      await runCompose(project, ['down']);
       console.log('Containers stopped on app close');
     } catch (error) {
       console.error('Error stopping containers:', error);
@@ -93,10 +99,11 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', async (event) => {
-  if ( config.dockerDirectory) {
+  if (isQuitting) return;
+  if (config.stopOnClose && (activeProject || projectFromConfig())) {
     event.preventDefault();
+    isQuitting = true;
     await stopContainersOnClose();
-    
     app.quit();
   }
 });
@@ -117,20 +124,155 @@ app.on('activate', () => {
   }
 });
 
-// Helper function to execute docker-compose commands
-function executeDockerCommand(command, cwd) {
+// ---------------------------------------------------------------------------
+// Docker Compose helpers
+// ---------------------------------------------------------------------------
+
+// Matches docker-compose.yml, docker-compose.yaml, compose.yml, compose.yaml and
+// variants such as docker-compose.prod.yml / compose-dev.yaml
+const COMPOSE_NAME_RE = /^(docker-)?compose([.\-][\w.\-]+)?\.ya?ml$/i;
+const YAML_RE = /\.ya?ml$/i;
+// Matches .env, .env.production, production.env ...
+const ENV_NAME_RE = /^(\.env(\..+)?|.+\.env)$/i;
+
+// Scan a folder for compose files and env files
+function scanDirectory(dirPath) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  } catch (error) {
+    return { success: false, error: `Cannot read directory: ${error.message}` };
+  }
+
+  const files = entries.filter(e => e.isFile()).map(e => e.name);
+
+  let composeFiles = files.filter(f => COMPOSE_NAME_RE.test(f));
+
+  // Fallback: any yaml file that has a top-level "services:" key
+  if (composeFiles.length === 0) {
+    composeFiles = files.filter(f => {
+      if (!YAML_RE.test(f)) return false;
+      try {
+        return /^services\s*:/m.test(fs.readFileSync(path.join(dirPath, f), 'utf8'));
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  // Prefer the standard names first
+  const priority = ['compose.yaml', 'compose.yml', 'docker-compose.yaml', 'docker-compose.yml'];
+  composeFiles.sort((a, b) => {
+    const pa = priority.indexOf(a.toLowerCase());
+    const pb = priority.indexOf(b.toLowerCase());
+    return (pb - pa) || a.localeCompare(b);
+  });
+
+  const envFiles = files.filter(f => ENV_NAME_RE.test(f)).sort((a, b) => {
+    if (a === '.env') return -1;
+    if (b === '.env') return 1;
+    return a.localeCompare(b);
+  });
+
+  if (composeFiles.length === 0) {
+    return { success: false, error: 'No docker-compose / compose .yml or .yaml file found in selected directory' };
+  }
+
+  return {
+    success: true,
+    path: dirPath,
+    composeFiles,
+    envFiles,
+    defaultComposeFile: composeFiles[0],
+    defaultEnvFile: envFiles.includes('.env') ? '.env' : null
+  };
+}
+
+// Detect "docker compose" (v2 plugin) vs legacy "docker-compose" (v1)
+let composeCmdPromise = null;
+function getComposeCommand() {
+  if (!composeCmdPromise) {
+    composeCmdPromise = new Promise((resolve) => {
+      execFile('docker', ['compose', 'version'], (error) => {
+        if (!error) return resolve({ bin: 'docker', baseArgs: ['compose'] });
+        execFile('docker-compose', ['version'], (error2) => {
+          if (!error2) return resolve({ bin: 'docker-compose', baseArgs: [] });
+          composeCmdPromise = null; // retry next time
+          resolve(null);
+        });
+      });
+    });
+  }
+  return composeCmdPromise;
+}
+
+// Build compose args for a project: { directory, composeFile, envFile }
+function projectArgs(project) {
+  if (!project || !project.directory || !project.composeFile) {
+    throw new Error('No compose project selected');
+  }
+  const args = [
+    '--project-directory', project.directory,
+    '-f', path.join(project.directory, project.composeFile)
+  ];
+  if (project.envFile) {
+    const envPath = path.join(project.directory, project.envFile);
+    if (fs.existsSync(envPath)) {
+      args.push('--env-file', envPath);
+    }
+  }
+  return args;
+}
+
+async function buildCommand(project, subArgs) {
+  const cmd = await getComposeCommand();
+  if (!cmd) {
+    throw new Error('Docker Compose not found. Install Docker (with the compose plugin) or docker-compose.');
+  }
+  return {
+    bin: cmd.bin,
+    args: [...cmd.baseArgs, ...projectArgs(project), ...subArgs],
+    cwd: project.directory
+  };
+}
+
+// Run a compose sub-command for a project and collect its output
+async function runCompose(project, subArgs) {
+  const { bin, args, cwd } = await buildCommand(project, subArgs);
   return new Promise((resolve, reject) => {
-    exec(command, { cwd }, (error, stdout, stderr) => {
+    execFile(bin, args, { cwd, maxBuffer: 50 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (error) {
-        reject({ error: error.message, stderr });
+        reject({ error: (stderr && stderr.trim()) || error.message, stderr });
       } else {
-        resolve({ stdout, stderr });
+        // compose writes progress (pull/up/down) to stderr
+        resolve({ stdout, stderr, output: [stdout, stderr].filter(Boolean).join('\n').trim() });
       }
     });
   });
 }
 
+function projectFromConfig() {
+  if (!config.dockerDirectory || !config.composeFile) return null;
+  return {
+    directory: config.dockerDirectory,
+    composeFile: config.composeFile,
+    envFile: config.envFile || null
+  };
+}
+
+// Wrap a compose call into an IPC-friendly result
+async function composeHandler(project, subArgs) {
+  try {
+    const result = await runCompose(project, subArgs);
+    return { success: true, output: result.output };
+  } catch (error) {
+    return { success: false, error: error.error || error.message || String(error) };
+  }
+}
+
+// ---------------------------------------------------------------------------
 // IPC Handlers
+// ---------------------------------------------------------------------------
 ipcMain.handle('get-config', async () => {
   return config;
 });
@@ -142,109 +284,63 @@ ipcMain.handle('save-config', async (event, newConfig) => {
 });
 
 ipcMain.handle('select-directory', async () => {
-  const { dialog } = require('electron');
   const result = await dialog.showOpenDialog(mainWindow, {
     properties: ['openDirectory']
   });
-  
-  if (!result.canceled && result.filePaths.length > 0) {
-    const dirPath = result.filePaths[0];
-    // Check if docker-compose.yml exists
-    const composeFile = path.join(dirPath, 'docker-compose.yml');
-    if (fs.existsSync(composeFile)) {
-      config.dockerDirectory = dirPath;
-      saveConfig();
-      return { success: true, path: dirPath };
-    } else {
-      return { success: false, error: 'docker-compose.yml not found in selected directory' };
-    }
+
+  if (result.canceled || result.filePaths.length === 0) {
+    return { success: false, error: 'No directory selected' };
   }
-  return { success: false, error: 'No directory selected' };
+  return scanDirectory(result.filePaths[0]);
 });
 
-ipcMain.handle('docker-up', async (event, dirPath) => {
+ipcMain.handle('set-active-project', async (event, project) => {
+  activeProject = project && project.directory && project.composeFile ? project : null;
+  return { success: true };
+});
+
+ipcMain.handle('scan-directory', async (event, dirPath) => {
+  return scanDirectory(dirPath);
+});
+
+ipcMain.handle('docker-up', (event, project) => composeHandler(project, ['up', '-d']));
+
+ipcMain.handle('docker-down', (event, project) => composeHandler(project, ['down']));
+
+ipcMain.handle('docker-restart', (event, project) => composeHandler(project, ['restart']));
+
+ipcMain.handle('docker-pull', (event, project) => composeHandler(project, ['pull']));
+
+ipcMain.handle('docker-status', (event, project) => composeHandler(project, ['ps', '-a']));
+
+ipcMain.handle('docker-logs', (event, project, service) => {
+  const args = ['logs', '--tail=100'];
+  if (service) args.push(service);
+  return composeHandler(project, args);
+});
+
+ipcMain.handle('docker-logs-follow', async (event, project, service) => {
+  let cmd;
   try {
-    const result = await executeDockerCommand('docker-compose up -d', dirPath);
-    return { success: true, output: result.stdout };
+    const args = ['logs', '-f', '--tail=200'];
+    if (service) args.push(service);
+    cmd = await buildCommand(project, args);
   } catch (error) {
-    return { success: false, error: error.error || error.stderr };
+    return { success: false, error: error.message };
   }
-});
 
-ipcMain.handle('docker-down', async (event, dirPath) => {
-  try {
-    const result = await executeDockerCommand('docker-compose down', dirPath);
-    return { success: true, output: result.stdout };
-  } catch (error) {
-    return { success: false, error: error.error || error.stderr };
-  }
-});
-
-ipcMain.handle('docker-restart', async (event, dirPath) => {
-  try {
-    const result = await executeDockerCommand('docker-compose restart', dirPath);
-    return { success: true, output: result.stdout };
-  } catch (error) {
-    return { success: false, error: error.error || error.stderr };
-  }
-});
-
-ipcMain.handle('docker-pull', async (event, dirPath) => {
-  try {
-    const result = await executeDockerCommand('docker-compose pull', dirPath);
-    return { success: true, output: result.stdout };
-  } catch (error) {
-    return { success: false, error: error.error || error.stderr };
-  }
-});
-
-ipcMain.handle('docker-status', async (event, dirPath) => {
-  try {
-    const result = await executeDockerCommand('docker-compose ps', dirPath);
-    return { success: true, output: result.stdout };
-  } catch (error) {
-    return { success: false, error: error.error || error.stderr };
-  }
-});
-
-ipcMain.handle('docker-logs', async (event, dirPath, service) => {
-  try {
-    const command = service 
-      ? `docker-compose logs --tail=100 ${service}`
-      : 'docker-compose logs --tail=100';
-    const result = await executeDockerCommand(command, dirPath);
-    return { success: true, output: result.stdout };
-  } catch (error) {
-    return { success: false, error: error.error || error.stderr };
-  }
-});
-
-ipcMain.handle('docker-logs-follow', async (event, dirPath, service) => {
-  const command = service 
-    ? `docker-compose logs -f ${service}`
-    : 'docker-compose logs -f';
-  
   return new Promise((resolve) => {
-    const process = exec(command, { cwd: dirPath });
-    
-    process.stdout.on('data', (data) => {
-      if (logWindow) {
-        logWindow.webContents.send('log-data', data.toString());
-      }
-    });
-    
-    process.stderr.on('data', (data) => {
-      if (logWindow) {
-        logWindow.webContents.send('log-data', data.toString());
-      }
-    });
-    
-    process.on('close', (code) => {
-      if (logWindow) {
-        logWindow.webContents.send('log-end', code);
-      }
+    const child = spawn(cmd.bin, cmd.args, { cwd: cmd.cwd });
+    const send = (data) => {
+      if (logWindow) logWindow.webContents.send('log-data', data.toString());
+    };
+    child.stdout.on('data', send);
+    child.stderr.on('data', send);
+    child.on('close', (code) => {
+      if (logWindow) logWindow.webContents.send('log-end', code);
       resolve({ success: true });
     });
+    if (logWindow) logWindow.once('closed', () => child.kill());
   });
 });
 
@@ -252,12 +348,12 @@ ipcMain.on('open-log-window', () => {
   createLogWindow();
 });
 
-ipcMain.handle('get-services', async (event, dirPath) => {
+ipcMain.handle('get-services', async (event, project) => {
   try {
-    const result = await executeDockerCommand('docker-compose config --services', dirPath);
-    const services = result.stdout.trim().split('\n').filter(s => s);
+    const result = await runCompose(project, ['config', '--services']);
+    const services = result.stdout.trim().split(/\r?\n/).filter(s => s);
     return { success: true, services };
   } catch (error) {
-    return { success: false, error: error.error || error.stderr };
+    return { success: false, error: error.error || error.message || String(error) };
   }
 });

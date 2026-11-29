@@ -1,17 +1,20 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
+// `project` is { directory, composeFile, envFile }
 contextBridge.exposeInMainWorld('electronAPI', {
   getConfig: () => ipcRenderer.invoke('get-config'),
   saveConfig: (config) => ipcRenderer.invoke('save-config', config),
   selectDirectory: () => ipcRenderer.invoke('select-directory'),
-  dockerUp: (dirPath) => ipcRenderer.invoke('docker-up', dirPath),
-  dockerDown: (dirPath) => ipcRenderer.invoke('docker-down', dirPath),
-  dockerRestart: (dirPath) => ipcRenderer.invoke('docker-restart', dirPath),
-  dockerPull: (dirPath) => ipcRenderer.invoke('docker-pull', dirPath),
-  dockerStatus: (dirPath) => ipcRenderer.invoke('docker-status', dirPath),
-  dockerLogs: (dirPath, service) => ipcRenderer.invoke('docker-logs', dirPath, service),
-  dockerLogsFollow: (dirPath, service) => ipcRenderer.invoke('docker-logs-follow', dirPath, service),
-  getServices: (dirPath) => ipcRenderer.invoke('get-services', dirPath),
+  scanDirectory: (dirPath) => ipcRenderer.invoke('scan-directory', dirPath),
+  setActiveProject: (project) => ipcRenderer.invoke('set-active-project', project),
+  dockerUp: (project) => ipcRenderer.invoke('docker-up', project),
+  dockerDown: (project) => ipcRenderer.invoke('docker-down', project),
+  dockerRestart: (project) => ipcRenderer.invoke('docker-restart', project),
+  dockerPull: (project) => ipcRenderer.invoke('docker-pull', project),
+  dockerStatus: (project) => ipcRenderer.invoke('docker-status', project),
+  dockerLogs: (project, service) => ipcRenderer.invoke('docker-logs', project, service),
+  dockerLogsFollow: (project, service) => ipcRenderer.invoke('docker-logs-follow', project, service),
+  getServices: (project) => ipcRenderer.invoke('get-services', project),
   openLogWindow: () => ipcRenderer.send('open-log-window'),
   onLogData: (callback) => ipcRenderer.on('log-data', (event, data) => callback(data)),
   onLogEnd: (callback) => ipcRenderer.on('log-end', (event, code) => callback(code))
