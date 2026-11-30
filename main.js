@@ -652,3 +652,198 @@ ipcMain.handle('get-services', async (event, project) => {
     return { success: false, error: error.error || error.message || String(error) };
   }
 });
+
+// ---------------------------------------------------------------------------
+// SQL Server database files (.mdf / .ldf): list and copy to <project>/mssql/data
+// ---------------------------------------------------------------------------
+
+// Run a compose sub-command with `input` fed to its stdin. Scripts go through stdin so
+// "$VARS" and quotes reach the container untouched (wsl.exe would expand them otherwise).
+async function runComposeInput(project, subArgs, input, timeout = 180000) {
+  const { bin, args, cwd } = await buildCommand(project, subArgs);
+  return new Promise((resolve, reject) => {
+    const child = execFile(bin, args, { ...PROC_OPTS, cwd, timeout, maxBuffer: 20 * 1024 * 1024 },
+      (error, stdout, stderr) => {
+        if (error) {
+          const msg = [stdout, stderr].map(s => (s || '').trim()).filter(Boolean).join('\n');
+          reject(new Error(msg || error.message));
+        } else {
+          resolve({ stdout, stderr });
+        }
+      });
+    child.stdin.on('error', () => {}); // process may exit before reading everything
+    child.stdin.end(input);
+  });
+}
+
+// Parse "docker compose ps --format json" (JSON array on older compose, one object per line on newer)
+function parseComposePs(text) {
+  const trimmed = (text || '').trim();
+  if (!trimmed) return [];
+  try {
+    const parsed = JSON.parse(trimmed);
+    return Array.isArray(parsed) ? parsed : [parsed];
+  } catch {
+    return trimmed.split(/\r?\n/).filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+  }
+}
+
+// Name of the running SQL Server service in the project (the one using an mssql image)
+async function findMssqlService(project) {
+  const result = await runCompose(project, ['ps', '--format', 'json']);
+  const rows = parseComposePs(result.stdout);
+  const row = rows.find(r => /mssql/i.test(r.Image || '') && /running/i.test(r.State || 'running'));
+  if (!row) throw new Error('No running SQL Server container found in this project. Start the services first.');
+  return row.Service;
+}
+
+// Run T-SQL as "sa" inside the SQL Server container (password from the container's own env)
+async function runSql(project, service, sql) {
+  if (/__J1SQL__/.test(sql)) throw new Error('Invalid SQL text');
+  const script = [
+    'P="${MSSQL_SA_PASSWORD:-${SA_PASSWORD:-}}"',
+    'if [ -z "$P" ]; then echo "MSSQL_SA_PASSWORD is not set in the SQL Server container" >&2; exit 2; fi',
+    'if [ -x /opt/mssql-tools18/bin/sqlcmd ]; then S=/opt/mssql-tools18/bin/sqlcmd; X=-C; else S=/opt/mssql-tools/bin/sqlcmd; X=; fi',
+    'Q=$(mktemp)',
+    "cat > \"$Q\" <<'__J1SQL__'",
+    sql,
+    '__J1SQL__',
+    '"$S" -S "localhost,${MSSQL_TCP_PORT:-1433}" -U sa -P "$P" $X -b -h -1 -W -s "|" -i "$Q"',
+    'R=$?; rm -f "$Q"; exit $R',
+    ''
+  ].join('\n');
+  const { stdout } = await runComposeInput(project, ['exec', '-T', service, 'bash', '-s'], script);
+  return stdout;
+}
+
+const LIST_DB_FILES_SQL = `SET NOCOUNT ON;
+SELECT d.name, f.type_desc, f.physical_name, CAST(f.size AS bigint) * 8, d.state_desc
+FROM sys.master_files f
+JOIN sys.databases d ON d.database_id = f.database_id
+WHERE d.database_id > 4 AND f.type IN (0, 1)
+ORDER BY d.name, f.type, f.file_id;`;
+
+// -> [{ database, type: 'data'|'log', path, name, sizeKB, state }]  (user databases only)
+async function listDbFiles(project, service) {
+  const out = await runSql(project, service, LIST_DB_FILES_SQL);
+  return out.split(/\r?\n/).map(l => l.trim()).filter(Boolean).map(line => {
+    const [database, typeDesc, filePath, sizeKB, state] = line.split('|');
+    if (!filePath || !filePath.startsWith('/')) return null;
+    return {
+      database,
+      type: typeDesc === 'LOG' ? 'log' : 'data',
+      path: filePath,
+      name: path.posix.basename(filePath),
+      sizeKB: Number(sizeKB) || 0,
+      state: state || ''
+    };
+  }).filter(Boolean);
+}
+
+const sqlName = (name) => `[${String(name).replace(/]/g, ']]')}]`;
+
+ipcMain.handle('db-files-list', async (event, project) => {
+  try {
+    const service = await findMssqlService(project);
+    const files = await listDbFiles(project, service);
+    return { success: true, service, files, target: path.join(project.directory, 'mssql', 'data') };
+  } catch (error) {
+    return { success: false, error: error.error || error.message || String(error) };
+  }
+});
+
+// Copy the files of one database (all, or the given paths) to <project>/mssql/data.
+// The database is taken OFFLINE during the copy so the files are consistent, then put back ONLINE.
+ipcMain.handle('db-files-copy', async (event, project, database, paths) => {
+  const sender = event.sender;
+  const say = (line, stream = 'stdout') => { if (!sender.isDestroyed()) sender.send('command-output', { line, stream }); };
+  let service;
+  let tookOffline = false;
+  try {
+    service = await findMssqlService(project);
+    // Re-read the list so only real files of this database can be copied
+    const all = (await listDbFiles(project, service)).filter(f => f.database === database);
+    if (all.length === 0) throw new Error(`Database "${database}" not found`);
+    const files = paths && paths.length ? all.filter(f => paths.includes(f.path)) : all;
+    if (files.length === 0) throw new Error('Selected file not found in the database');
+
+    const targetDir = path.join(project.directory, 'mssql', 'data');
+    fs.mkdirSync(targetDir, { recursive: true });
+    const cmd = await getComposeCommand();
+
+    if (/^ONLINE$/i.test(all[0].state)) {
+      say(`Taking database ${database} offline...`);
+      await runSql(project, service, `ALTER DATABASE ${sqlName(database)} SET OFFLINE WITH ROLLBACK IMMEDIATE;`);
+      tookOffline = true;
+    }
+
+    const copied = [];
+    for (const f of files) {
+      const dest = path.join(targetDir, f.name);
+      say(`Copying ${f.name} (${(f.sizeKB / 1024).toFixed(1)} MB)...`);
+      await runCompose(project, ['cp', `${service}:${f.path}`, cmd && cmd.wsl ? toWslPath(dest) : dest]);
+      copied.push({ name: f.name, dest, bytes: fs.existsSync(dest) ? fs.statSync(dest).size : null });
+    }
+    return { success: true, copied, target: targetDir };
+  } catch (error) {
+    return { success: false, error: error.error || error.message || String(error) };
+  } finally {
+    if (tookOffline) {
+      try {
+        say(`Bringing database ${database} back online...`);
+        await runSql(project, service, `ALTER DATABASE ${sqlName(database)} SET ONLINE;`);
+      } catch (error) {
+        say(`Could not bring ${database} back online: ${error.message}. Restart SQL Server to recover.`, 'stderr');
+      }
+    }
+  }
+});
+
+// Back up one database ('*' = every user database) to <project>/mssql/backup/<db>_<timestamp>.bak.
+// The backup is written to a temp folder inside the container (not a Windows mount, which
+// SQL Server can't write to reliably), copied out, then removed. Databases stay online.
+const CONTAINER_BACKUP_DIR = '/var/opt/mssql/.j1-backup-tmp';
+
+ipcMain.handle('db-backup', async (event, project, database) => {
+  const sender = event.sender;
+  const say = (line, stream = 'stdout') => { if (!sender.isDestroyed()) sender.send('command-output', { line, stream }); };
+  let service;
+  try {
+    service = await findMssqlService(project);
+    const known = [...new Set((await listDbFiles(project, service)).map(f => f.database))];
+    const databases = database === '*' ? known : known.filter(d => d === database);
+    if (databases.length === 0) throw new Error(database === '*' ? 'No user databases found' : `Database "${database}" not found`);
+
+    const targetDir = path.join(project.directory, 'mssql', 'backup');
+    fs.mkdirSync(targetDir, { recursive: true });
+    const cmd = await getComposeCommand();
+    await runComposeInput(project, ['exec', '-T', service, 'bash', '-s'], `mkdir -p '${CONTAINER_BACKUP_DIR}'\n`);
+
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+
+    const backups = [];
+    for (const db of databases) {
+      const fileName = `${db.replace(/[^\w.-]+/g, '_')}_${stamp}.bak`;
+      const inContainer = `${CONTAINER_BACKUP_DIR}/${fileName}`;
+      const dest = path.join(targetDir, fileName);
+
+      say(`Backing up ${db}...`);
+      await runSql(project, service,
+        `BACKUP DATABASE ${sqlName(db)} TO DISK = N'${inContainer.replace(/'/g, "''")}' ` +
+        `WITH COPY_ONLY, INIT, CHECKSUM, NAME = N'${db.replace(/'/g, "''")} backup ${stamp}';`);
+
+      say(`Saving ${fileName}...`);
+      try {
+        await runCompose(project, ['cp', `${service}:${inContainer}`, cmd && cmd.wsl ? toWslPath(dest) : dest]);
+      } finally {
+        await runComposeInput(project, ['exec', '-T', service, 'bash', '-s'], `rm -f '${inContainer}'\n`).catch(() => {});
+      }
+      backups.push({ database: db, name: fileName, dest, bytes: fs.existsSync(dest) ? fs.statSync(dest).size : null });
+    }
+    return { success: true, backups, target: targetDir };
+  } catch (error) {
+    return { success: false, error: error.error || error.message || String(error) };
+  }
+});

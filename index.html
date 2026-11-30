@@ -226,6 +226,51 @@
       background: white;
     }
 
+    .db-files-section {
+      background: var(--panel);
+      border: 2px solid var(--border);
+      border-radius: 12px;
+      padding: clamp(16px, 1.2vw, 24px);
+      margin-bottom: clamp(14px, 1vw, 22px);
+    }
+
+    .db-files-section h3 {
+      color: #333;
+      font-size: clamp(15px, 1vw, 20px);
+      margin-bottom: 6px;
+    }
+
+    .db-files-hint {
+      color: #666;
+      font-size: clamp(12px, 0.8vw, 14px);
+      margin-bottom: 12px;
+    }
+
+    .db-files-hint code {
+      font-family: Consolas, monospace;
+      background: #f1f1f1;
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
+
+    .db-files-row {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      min-width: 0;
+    }
+
+    .db-files-row select {
+      flex: 1;
+      min-width: 0;
+      padding: clamp(8px, 0.7vw, 12px);
+      border: 1px solid #ddd;
+      border-radius: 8px;
+      font-family: Consolas, monospace;
+      font-size: clamp(12px, 0.8vw, 14px);
+      background: white;
+    }
+
     button {
       border: none;
       border-radius: 8px;
@@ -481,6 +526,23 @@
       <button class="btn-info" id="pullBtn">⬇ Pull Updates</button>
       <button class="btn-secondary" id="statusBtn">📊 Status</button>
       <button class="btn-primary" id="logsBtn">📋 View Logs</button>
+    </div>
+
+    <div class="db-files-section" id="dbFilesSection" style="display:none;">
+      <h3>🗄️ Database Files (SQL Server)</h3>
+      <p class="db-files-hint">
+        Copy <code>.mdf</code> / <code>.ldf</code> files from the running SQL Server container to
+        <code id="dbFilesTarget">./mssql/data</code>. The database goes offline for a few seconds while it is copied.<br>
+        <strong>Backup</strong> saves a <code>.bak</code> file to <code id="dbBackupTarget">./mssql/backup</code> while the database stays online.
+      </p>
+      <div class="db-files-row">
+        <select id="dbFileSelect" disabled>
+          <option value="">Press "Load files" to list database files</option>
+        </select>
+        <button class="btn-secondary" id="dbLoadBtn">↻ Load files</button>
+        <button class="btn-primary" id="dbCopyBtn" disabled>⬇ Copy to ./mssql/data</button>
+        <button class="btn-success" id="dbBackupBtn" disabled title="BACKUP DATABASE to ./mssql/backup (database stays online)">💾 Backup</button>
+      </div>
     </div>
 
     <div class="status-section">

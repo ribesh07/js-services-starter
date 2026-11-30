@@ -18,6 +18,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   dockerLogs: (project, service) => ipcRenderer.invoke('docker-logs', project, service),
   dockerLogsFollow: (project, service) => ipcRenderer.invoke('docker-logs-follow', project, service),
   getServices: (project) => ipcRenderer.invoke('get-services', project),
+  // SQL Server .mdf / .ldf files -> <compose folder>/mssql/data
+  dbFilesList: (project) => ipcRenderer.invoke('db-files-list', project),
+  dbFilesCopy: (project, database, paths) => ipcRenderer.invoke('db-files-copy', project, database, paths),
+  // BACKUP DATABASE -> <compose folder>/mssql/backup  (database '*' = all user databases)
+  dbBackup: (project, database) => ipcRenderer.invoke('db-backup', project, database),
   openLogWindow: () => ipcRenderer.send('open-log-window'),
   onLogData: (callback) => ipcRenderer.on('log-data', (event, data) => callback(data)),
   // Live output lines from Start / Stop / Restart / Pull: { line, stream }

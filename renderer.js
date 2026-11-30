@@ -1,6 +1,8 @@
 // Currently loaded compose project: { directory, composeFile, envFile }
 let project = null;
 let services = [];
+// DB file dropdown: each option points at { database, paths: [] = all files | [path], label }
+let dbChoices = [];
 
 const elements = {
   selectDirBtn: document.getElementById('selectDirBtn'),
@@ -25,7 +27,14 @@ const elements = {
   dockerBadgeText: document.getElementById('dockerBadgeText'),
   busyText: document.getElementById('busyText'),
   fixDirectoryCheck: document.getElementById('fixDirectoryCheck'),
-  stopOnCloseCheck: document.getElementById('stopOnCloseCheck')
+  stopOnCloseCheck: document.getElementById('stopOnCloseCheck'),
+  dbFilesSection: document.getElementById('dbFilesSection'),
+  dbFilesTarget: document.getElementById('dbFilesTarget'),
+  dbFileSelect: document.getElementById('dbFileSelect'),
+  dbLoadBtn: document.getElementById('dbLoadBtn'),
+  dbCopyBtn: document.getElementById('dbCopyBtn'),
+  dbBackupBtn: document.getElementById('dbBackupBtn'),
+  dbBackupTarget: document.getElementById('dbBackupTarget')
 };
 
 // ---------------------------------------------------------------------------
@@ -92,8 +101,11 @@ function setButtonsDisabled(disabled) {
   [
     elements.upBtn, elements.downBtn, elements.restartBtn, elements.pullBtn,
     elements.statusBtn, elements.logsBtn, elements.selectDirBtn, elements.setupBtn,
-    elements.composeSelect, elements.envSelect
+    elements.composeSelect, elements.envSelect, elements.dbLoadBtn
   ].forEach(el => { el.disabled = disabled; });
+  // DB file picker / copy button are only usable once a list is loaded
+  elements.dbFileSelect.disabled = disabled || dbChoices.length === 0;
+  updateDbButtons(disabled);
 }
 
 // ---------------------------------------------------------------------------
@@ -197,6 +209,8 @@ async function applyScan(scan, preferred = {}) {
   fillSelect(elements.envSelect, scan.envFiles, project.envFile, 'None');
   elements.filePickers.style.display = 'grid';
   elements.controls.style.display = 'grid';
+  elements.dbFilesSection.style.display = 'block';
+  resetDbFiles();
 
   appendOutput(`Compose file: ${composeFile}`, 'success');
   appendOutput(project.envFile ? `Env file: ${project.envFile}` : 'Env file: none');
@@ -400,6 +414,155 @@ elements.logsBtn.addEventListener('click', () => {
 elements.clearBtn.addEventListener('click', () => {
   clearOutput();
   appendOutput('Output cleared.');
+});
+
+// ---------------------------------------------------------------------------
+// Database files (.mdf / .ldf) -> <compose folder>/mssql/data
+// ---------------------------------------------------------------------------
+
+function formatSize(kb) {
+  if (kb >= 1024 * 1024) return `${(kb / 1024 / 1024).toFixed(2)} GB`;
+  if (kb >= 1024) return `${(kb / 1024).toFixed(1)} MB`;
+  return `${kb} KB`;
+}
+
+function resetDbFiles(message = 'Press "Load files" to list database files') {
+  dbChoices = [];
+  elements.dbFileSelect.innerHTML = '';
+  const opt = document.createElement('option');
+  opt.value = '';
+  opt.textContent = message;
+  elements.dbFileSelect.appendChild(opt);
+  elements.dbFileSelect.disabled = true;
+  updateDbButtons();
+  if (project) {
+    const sep = project.directory.includes('\\') ? '\\' : '/';
+    elements.dbFilesTarget.textContent = `${project.directory}${sep}mssql${sep}data`;
+    elements.dbBackupTarget.textContent = `${project.directory}${sep}mssql${sep}backup`;
+  }
+}
+
+// Copy needs a real database/file; Backup also accepts "All databases" ('*')
+function updateDbButtons(disabled = false) {
+  const choice = dbChoices[Number(elements.dbFileSelect.value)];
+  const selected = elements.dbFileSelect.value !== '' && choice;
+  elements.dbCopyBtn.disabled = disabled || !selected || choice.database === '*';
+  elements.dbBackupBtn.disabled = disabled || !selected;
+}
+
+function addDbChoice(parent, choice) {
+  const opt = document.createElement('option');
+  opt.value = String(dbChoices.length);
+  opt.textContent = choice.label;
+  dbChoices.push(choice);
+  parent.appendChild(opt);
+}
+
+function fillDbFiles(files) {
+  resetDbFiles(files.length ? 'Select a database or file...' : 'No user databases found');
+  if (files.length) {
+    addDbChoice(elements.dbFileSelect, { database: '*', paths: [], label: '★ All databases (backup only)' });
+  }
+  const byDb = new Map();
+  files.forEach(f => {
+    if (!byDb.has(f.database)) byDb.set(f.database, []);
+    byDb.get(f.database).push(f);
+  });
+
+  byDb.forEach((dbFiles, database) => {
+    const group = document.createElement('optgroup');
+    const total = dbFiles.reduce((sum, f) => sum + f.sizeKB, 0);
+    group.label = `${database}${/^ONLINE$/i.test(dbFiles[0].state) ? '' : ` (${dbFiles[0].state})`}`;
+    addDbChoice(group, {
+      database,
+      paths: [],
+      label: `All files of ${database} (${dbFiles.map(f => f.name).join(' + ')}, ${formatSize(total)})`
+    });
+    dbFiles.forEach(f => addDbChoice(group, {
+      database,
+      paths: [f.path],
+      label: `${f.name}  –  ${f.type === 'log' ? 'log' : 'data'}, ${formatSize(f.sizeKB)}`
+    }));
+    elements.dbFileSelect.appendChild(group);
+  });
+
+  elements.dbFileSelect.disabled = dbChoices.length === 0;
+}
+
+elements.dbFileSelect.addEventListener('change', () => updateDbButtons());
+
+elements.dbBackupBtn.addEventListener('click', async () => {
+  const choice = dbChoices[Number(elements.dbFileSelect.value)];
+  if (!project || !choice) return;
+  const what = choice.database === '*' ? 'all databases' : choice.database;
+
+  const endBusy = startBusy(`Backing up ${what}...`, elements.dbBackupBtn);
+  appendOutput(`Backing up ${what} to ${elements.dbBackupTarget.textContent}...`);
+  resetLiveOutput();
+  try {
+    const result = await window.electronAPI.dbBackup(project, choice.database);
+    if (result.success) {
+      result.backups.forEach(b => appendOutput(
+        `Backup of ${b.database} saved: ${b.dest}${b.bytes != null ? ` (${formatSize(Math.round(b.bytes / 1024))})` : ''}`, 'success'));
+    } else {
+      appendOutput(`Backup failed: ${result.error}`, 'error');
+    }
+  } catch (error) {
+    appendOutput(`Backup failed: ${error.message || error}`, 'error');
+  } finally {
+    endBusy();
+  }
+});
+
+elements.dbLoadBtn.addEventListener('click', async () => {
+  if (!project) return;
+  const endBusy = startBusy('Reading database files...', elements.dbLoadBtn);
+  appendOutput('Reading database files from SQL Server...');
+  try {
+    const result = await window.electronAPI.dbFilesList(project);
+    if (result.success) {
+      fillDbFiles(result.files);
+      const dbCount = new Set(result.files.map(f => f.database)).size;
+      appendOutput(`Found ${result.files.length} file(s) in ${dbCount} database(s) (service: ${result.service})`, 'success');
+    } else {
+      resetDbFiles('Could not load files – see output');
+      appendOutput(`Error: ${result.error}`, 'error');
+    }
+  } catch (error) {
+    appendOutput(`Error: ${error.message || error}`, 'error');
+  } finally {
+    endBusy();
+  }
+});
+
+elements.dbCopyBtn.addEventListener('click', async () => {
+  const choice = dbChoices[Number(elements.dbFileSelect.value)];
+  if (!project || !choice) return;
+
+  const ok = confirm(
+    `Copy ${choice.paths.length ? 'this file' : `all files of "${choice.database}"`} to\n` +
+    `${elements.dbFilesTarget.textContent} ?\n\n` +
+    `Database "${choice.database}" will be taken OFFLINE while copying (open connections are closed) ` +
+    `and brought back ONLINE afterwards.\nExisting files with the same name are overwritten.`
+  );
+  if (!ok) return;
+
+  const endBusy = startBusy(`Copying ${choice.database} files...`, elements.dbCopyBtn);
+  appendOutput(`Copying ${choice.paths.length ? choice.label : `all files of ${choice.database}`}...`);
+  resetLiveOutput();
+  try {
+    const result = await window.electronAPI.dbFilesCopy(project, choice.database, choice.paths);
+    if (result.success) {
+      result.copied.forEach(c => appendOutput(
+        `Saved ${c.dest}${c.bytes != null ? ` (${formatSize(Math.round(c.bytes / 1024))})` : ''}`, 'success'));
+    } else {
+      appendOutput(`Error: ${result.error}`, 'error');
+    }
+  } catch (error) {
+    appendOutput(`Error: ${error.message || error}`, 'error');
+  } finally {
+    endBusy();
+  }
 });
 
 // Initial message
