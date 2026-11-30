@@ -57,6 +57,64 @@
       min-height: 0;
     }
 
+    .app-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 16px;
+    }
+
+    .app-title {
+      min-width: 0;
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+
+    .docker-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: #edf2f7;
+      color: #4a5568;
+      font-size: clamp(12px, 0.8vw, 14px);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .docker-badge .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #a0aec0;
+    }
+
+    .docker-badge.ok { background: #f0fff4; color: #276749; }
+    .docker-badge.ok .dot { background: var(--success); }
+    .docker-badge.bad { background: #fff5f5; color: #c53030; }
+    .docker-badge.bad .dot { background: var(--danger); }
+
+    .btn-setup {
+      background: #2d3748;
+      color: white;
+    }
+
+    .btn-setup.attention {
+      background: var(--warning);
+      animation: pulse 1.6s ease-in-out infinite;
+    }
+
+    @keyframes pulse {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(237, 137, 54, 0.6); }
+      50% { box-shadow: 0 0 0 8px rgba(237, 137, 54, 0); }
+    }
+
     h1 {
       color: #333;
       font-size: clamp(24px, 1.8vw, 40px);
@@ -360,8 +418,18 @@
 </head>
 <body>
   <div class="container">
-    <h1>🐳 J1Soft Service Manager</h1>
-    <p class="subtitle">Manage your Services with ease</p>
+    <div class="app-header">
+      <div class="app-title">
+        <h1>🐳 J1Soft Service Manager</h1>
+        <p class="subtitle">Manage your Services with ease</p>
+      </div>
+      <div class="header-actions">
+        <span class="docker-badge" id="dockerBadge" title="Docker status">
+          <span class="dot"></span><span id="dockerBadgeText">Checking Docker...</span>
+        </span>
+        <button class="btn-setup" id="setupBtn" title="Check Docker and install / configure it if needed">🛠 Check &amp; Setup Docker</button>
+      </div>
+    </div>
 
     <div class="directory-section">
       <div class="directory-path">

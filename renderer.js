@@ -20,6 +20,9 @@ const elements = {
   clearBtn: document.getElementById('clearBtn'),
   output: document.getElementById('output'),
   busyIndicator: document.getElementById('busyIndicator'),
+  setupBtn: document.getElementById('setupBtn'),
+  dockerBadge: document.getElementById('dockerBadge'),
+  dockerBadgeText: document.getElementById('dockerBadgeText'),
   busyText: document.getElementById('busyText'),
   fixDirectoryCheck: document.getElementById('fixDirectoryCheck'),
   stopOnCloseCheck: document.getElementById('stopOnCloseCheck')
@@ -88,7 +91,7 @@ function clearOutput() {
 function setButtonsDisabled(disabled) {
   [
     elements.upBtn, elements.downBtn, elements.restartBtn, elements.pullBtn,
-    elements.statusBtn, elements.logsBtn, elements.selectDirBtn,
+    elements.statusBtn, elements.logsBtn, elements.selectDirBtn, elements.setupBtn,
     elements.composeSelect, elements.envSelect
   ].forEach(el => { el.disabled = disabled; });
 }
@@ -402,6 +405,83 @@ elements.clearBtn.addEventListener('click', () => {
 // Initial message
 appendOutput('Services initialized.');
 appendOutput('Select a directory containing a docker-compose / compose .yml or .yaml file to get started.');
+
+// ---------------------------------------------------------------------------
+// Docker check & setup (top-right button)
+// ---------------------------------------------------------------------------
+function setDockerBadge(state, text) {
+  elements.dockerBadge.classList.remove('ok', 'bad');
+  if (state) elements.dockerBadge.classList.add(state);
+  elements.dockerBadgeText.textContent = text;
+  elements.setupBtn.classList.toggle('attention', state === 'bad');
+}
+
+async function refreshDockerEngine() {
+  const engine = await window.electronAPI.getDockerEngine();
+  if (engine.success) {
+    setDockerBadge('ok', engine.wsl ? 'Docker (WSL) ready' : 'Docker ready');
+    appendOutput(`Using ${engine.label}`, 'success');
+  } else {
+    setDockerBadge('bad', 'Docker not set up');
+    appendOutput('Docker was not found. Click "Check & Setup Docker" (top right) to install and configure it.', 'error');
+  }
+  return engine;
+}
+
+async function runDockerCheck() {
+  const result = await window.electronAPI.dockerCheck();
+  appendOutput('Docker check:');
+  result.checks.forEach((c) => {
+    appendOutput(`${c.ok ? '✔' : '✘'} ${c.name}${c.detail ? ` — ${c.detail}` : ''}`, c.ok ? 'success' : 'error');
+  });
+  return result;
+}
+
+elements.setupBtn.addEventListener('click', async () => {
+  let endBusy = startBusy('Checking Docker...', elements.setupBtn);
+  try {
+    const check = await runDockerCheck();
+
+    if (check.ready) {
+      appendOutput('Docker is installed and running — nothing to set up.', 'success');
+      await refreshDockerEngine();
+      return;
+    }
+
+    if (check.platform !== 'win32') {
+      setDockerBadge('bad', 'Docker not running');
+      appendOutput('Install Docker Engine with the Compose plugin and start it, then click "Check & Setup Docker" again.', 'error');
+      return;
+    }
+
+    endBusy();
+    endBusy = startBusy('Setting up Docker (follow the PowerShell window)...', elements.setupBtn);
+    appendOutput('Starting Docker setup. Approve the administrator prompt; progress also appears below.');
+    resetLiveOutput();
+
+    const result = await window.electronAPI.dockerSetup(project ? project.directory : null);
+    if (result.success) {
+      appendOutput('Docker setup finished successfully!', 'success');
+      const engine = await refreshDockerEngine();
+      if (engine.success && project) {
+        await loadServices();
+        await checkStatus();
+      }
+    } else if (result.restartRequired) {
+      setDockerBadge('bad', 'Restart required');
+      appendOutput(result.error, 'error');
+    } else {
+      appendOutput(result.error, result.cancelled ? 'info' : 'error');
+    }
+  } catch (error) {
+    appendOutput(`Error: ${error.message || error}`, 'error');
+  } finally {
+    endBusy();
+  }
+});
+
+// Show which Docker the app will use (native / Docker Desktop / Docker in WSL)
+refreshDockerEngine();
 
 // Load saved configuration
 loadSavedConfig();

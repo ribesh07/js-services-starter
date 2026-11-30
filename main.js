@@ -108,13 +108,14 @@ app.on('before-quit', async (event) => {
   }
 });
 
-app.on('window-all-closed', async () => {
-  // await stopContainersOnClose();
-  if (process.platform !== 'darwin') {
-    app.quit();
+app.on('will-quit', () => {
+  stopWslKeepAlive();
+});
 
-  }
-  app.exit(0)
+app.on('window-all-closed', () => {
+  // Quit on every platform; before-quit stops the containers first.
+  // (Calling app.exit() here would kill the app before "docker compose down" finishes.)
+  app.quit();
 });
 
 
@@ -188,37 +189,108 @@ function scanDirectory(dirPath) {
   };
 }
 
-// Detect "docker compose" (v2 plugin) vs legacy "docker-compose" (v1)
+const IS_WINDOWS = process.platform === 'win32';
+const WSL_DISTRO = () => config.wslDistro || 'Debian';
+
+// Hide console windows (wsl.exe / docker.exe) on Windows; UTF-8 output from wsl.exe
+const PROC_OPTS = { windowsHide: true, env: { ...process.env, WSL_UTF8: '1' } };
+
+// Promise wrapper around execFile that never rejects
+function tryExec(bin, args, timeout = 20000) {
+  return new Promise((resolve) => {
+    execFile(bin, args, { ...PROC_OPTS, timeout }, (error, stdout, stderr) => {
+      resolve({ ok: !error, stdout: stdout || '', stderr: stderr || '' });
+    });
+  });
+}
+
+// Windows path -> path inside WSL:  C:\a\b -> /mnt/c/a/b,  \\wsl$\Debian\home\x -> /home/x
+function toWslPath(winPath) {
+  const unc = winPath.match(/^\\\\wsl(?:\$|\.localhost)\\[^\\]+\\(.*)$/i);
+  if (unc) return '/' + unc[1].replace(/\\/g, '/');
+  const drive = winPath.match(/^([A-Za-z]):[\\/]?(.*)$/);
+  if (drive) return `/mnt/${drive[1].toLowerCase()}/${drive[2].replace(/\\/g, '/')}`;
+  return winPath.replace(/\\/g, '/');
+}
+
+// Docker in WSL: make sure the daemon is up (WSL may have just booted)
+async function ensureWslDocker(distro) {
+  const wsl = (cmd) => tryExec('wsl.exe', ['-d', distro, '-u', 'root', '--', 'sh', '-c', cmd], 30000);
+  for (let i = 0; i < 20; i++) {
+    if ((await wsl('docker info >/dev/null 2>&1')).ok) return true;
+    if (i === 2) await wsl('systemctl start docker 2>/dev/null || service docker start');
+    await new Promise(r => setTimeout(r, 1500));
+  }
+  return false;
+}
+
+// Keep the WSL VM alive while the app runs, otherwise WSL shuts it down
+// (and stops the containers) a few seconds after the last command exits.
+let wslKeepAlive = null;
+function startWslKeepAlive(distro) {
+  if (wslKeepAlive) return;
+  wslKeepAlive = spawn('wsl.exe', ['-d', distro, '-u', 'root', '--', 'sleep', 'infinity'], { ...PROC_OPTS, stdio: 'ignore' });
+  wslKeepAlive.on('exit', () => { wslKeepAlive = null; });
+}
+function stopWslKeepAlive() {
+  if (wslKeepAlive) { wslKeepAlive.kill(); wslKeepAlive = null; }
+}
+
+// Pick how to run compose:
+//   1. native "docker compose" (Linux/macOS, or Docker Desktop on Windows) when its daemon answers
+//   2. Windows only: Docker Engine inside WSL  ->  wsl -d Debian -u root -- docker compose ...
+//   3. native docker CLI even if the daemon is down (errors will explain), then legacy docker-compose
 let composeCmdPromise = null;
 function getComposeCommand() {
   if (!composeCmdPromise) {
-    composeCmdPromise = new Promise((resolve) => {
-      execFile('docker', ['compose', 'version'], (error) => {
-        if (!error) return resolve({ bin: 'docker', baseArgs: ['compose'] });
-        execFile('docker-compose', ['version'], (error2) => {
-          if (!error2) return resolve({ bin: 'docker-compose', baseArgs: [] });
-          composeCmdPromise = null; // retry next time
-          resolve(null);
-        });
-      });
+    composeCmdPromise = (async () => {
+      const native = await tryExec('docker', ['compose', 'version']);
+      if (native.ok && (!IS_WINDOWS || (await tryExec('docker', ['info'], 15000)).ok)) {
+        return { bin: 'docker', baseArgs: ['compose'], label: 'Docker' };
+      }
+
+      if (IS_WINDOWS) {
+        const distro = WSL_DISTRO();
+        const wslCompose = await tryExec('wsl.exe', ['-d', distro, '-u', 'root', '--', 'docker', 'compose', 'version'], 60000);
+        if (wslCompose.ok) {
+          await ensureWslDocker(distro);
+          startWslKeepAlive(distro);
+          return {
+            bin: 'wsl.exe',
+            baseArgs: ['-d', distro, '-u', 'root', '--', 'docker', 'compose'],
+            wsl: true,
+            label: `Docker Engine in WSL (${distro})`
+          };
+        }
+      }
+
+      if (native.ok) return { bin: 'docker', baseArgs: ['compose'], label: 'Docker' };
+      if ((await tryExec('docker-compose', ['version'])).ok) {
+        return { bin: 'docker-compose', baseArgs: [], label: 'docker-compose (v1)' };
+      }
+      return null;
+    })().then((cmd) => {
+      if (!cmd) composeCmdPromise = null; // retry next time
+      return cmd;
     });
   }
   return composeCmdPromise;
 }
 
 // Build compose args for a project: { directory, composeFile, envFile }
-function projectArgs(project) {
+function projectArgs(project, cmd) {
   if (!project || !project.directory || !project.composeFile) {
     throw new Error('No compose project selected');
   }
+  const p = cmd && cmd.wsl ? toWslPath : (x) => x;
   const args = [
-    '--project-directory', project.directory,
-    '-f', path.join(project.directory, project.composeFile)
+    '--project-directory', p(project.directory),
+    '-f', p(path.join(project.directory, project.composeFile))
   ];
   if (project.envFile) {
     const envPath = path.join(project.directory, project.envFile);
     if (fs.existsSync(envPath)) {
-      args.push('--env-file', envPath);
+      args.push('--env-file', p(envPath));
     }
   }
   return args;
@@ -227,11 +299,13 @@ function projectArgs(project) {
 async function buildCommand(project, subArgs) {
   const cmd = await getComposeCommand();
   if (!cmd) {
-    throw new Error('Docker Compose not found. Install Docker (with the compose plugin) or docker-compose.');
+    throw new Error(IS_WINDOWS
+      ? 'Docker not found. Run scripts\\Install-Docker-WSL.cmd (Docker in WSL) or install Docker Desktop.'
+      : 'Docker Compose not found. Install Docker (with the compose plugin) or docker-compose.');
   }
   return {
     bin: cmd.bin,
-    args: [...cmd.baseArgs, ...projectArgs(project), ...subArgs],
+    args: [...cmd.baseArgs, ...projectArgs(project, cmd), ...subArgs],
     cwd: project.directory
   };
 }
@@ -240,7 +314,7 @@ async function buildCommand(project, subArgs) {
 async function runCompose(project, subArgs) {
   const { bin, args, cwd } = await buildCommand(project, subArgs);
   return new Promise((resolve, reject) => {
-    execFile(bin, args, { cwd, maxBuffer: 50 * 1024 * 1024 }, (error, stdout, stderr) => {
+    execFile(bin, args, { ...PROC_OPTS, cwd, maxBuffer: 50 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (error) {
         reject({ error: (stderr && stderr.trim()) || error.message, stderr });
       } else {
@@ -260,7 +334,7 @@ async function runComposeStreaming(project, subArgs, sender) {
   const { bin, args, cwd } = await buildCommand(project, subArgs);
 
   return new Promise((resolve) => {
-    const child = spawn(bin, args, { cwd });
+    const child = spawn(bin, args, { ...PROC_OPTS, cwd });
     const tail = []; // last lines, used as the error message on failure
     const buffers = { stdout: '', stderr: '' };
 
@@ -353,6 +427,168 @@ ipcMain.handle('select-directory', async () => {
   return scanDirectory(result.filePaths[0]);
 });
 
+// ---------------------------------------------------------------------------
+// Docker check & setup (Windows: Docker Engine in WSL via Install-Docker-WSL.ps1)
+// ---------------------------------------------------------------------------
+function getSetupScriptPath() {
+  const candidates = [
+    path.join(process.resourcesPath || '', 'scripts', 'Install-Docker-WSL.ps1'), // packaged app
+    path.join(__dirname, 'scripts', 'windows', 'Install-Docker-WSL.ps1')        // npm start
+  ];
+  return candidates.find(p => fs.existsSync(p)) || null;
+}
+
+const SETUP_LOG = path.join(process.env.ProgramData || 'C:\\ProgramData', 'J1soft', 'docker-wsl-setup.log');
+
+// Returns { ready, platform, checks: [{ name, ok, detail }] }
+async function checkDocker() {
+  const checks = [];
+  const add = (name, ok, detail = '') => checks.push({ name, ok, detail });
+
+  const nativeCompose = await tryExec('docker', ['compose', 'version']);
+  const nativeDaemon = nativeCompose.ok && (await tryExec('docker', ['info'], 15000)).ok;
+
+  if (!IS_WINDOWS) {
+    add('Docker Compose installed', nativeCompose.ok, nativeCompose.stdout.trim());
+    add('Docker daemon running', nativeDaemon);
+    return { ready: nativeDaemon, platform: process.platform, checks };
+  }
+
+  const distro = WSL_DISTRO();
+  if (nativeCompose.ok) add('Docker Desktop running', nativeDaemon, nativeDaemon ? 'will be used' : 'installed but not running');
+
+  const wslStatus = await tryExec('wsl.exe', ['--status'], 30000);
+  add('WSL installed', wslStatus.ok);
+
+  let distroOk = false;
+  if (wslStatus.ok) {
+    const list = await tryExec('wsl.exe', ['--list', '--quiet'], 30000);
+    const names = list.stdout.replace(/\0/g, '').split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+    distroOk = names.some(n => n.toLowerCase() === distro.toLowerCase());
+  }
+  add(`${distro} (WSL) installed`, distroOk);
+
+  let composeOk = false;
+  let daemonOk = false;
+  if (distroOk) {
+    const v = await tryExec('wsl.exe', ['-d', distro, '-u', 'root', '--', 'docker', 'compose', 'version'], 60000);
+    composeOk = v.ok;
+    add(`Docker Compose in ${distro}`, composeOk, composeOk ? v.stdout.trim() : 'not installed');
+    if (composeOk) {
+      daemonOk = await ensureWslDocker(distro);
+      add(`Docker daemon in ${distro} running`, daemonOk);
+    }
+  }
+
+  return { ready: nativeDaemon || (composeOk && daemonOk), platform: 'win32', checks };
+}
+
+// Stream new lines of the setup transcript to the window while setup runs
+function tailSetupLog(sender) {
+  let offset = fs.existsSync(SETUP_LOG) ? fs.statSync(SETUP_LOG).size : 0;
+  let encoding = null;
+  let partial = '';
+
+  const timer = setInterval(() => {
+    try {
+      if (!fs.existsSync(SETUP_LOG)) return;
+      const size = fs.statSync(SETUP_LOG).size;
+      if (size < offset) offset = 0; // file was recreated
+      if (size === offset) return;
+
+      if (!encoding) {
+        const head = Buffer.alloc(2);
+        const fd0 = fs.openSync(SETUP_LOG, 'r');
+        fs.readSync(fd0, head, 0, 2, 0);
+        fs.closeSync(fd0);
+        encoding = head[0] === 0xff && head[1] === 0xfe ? 'utf16le' : 'utf8';
+      }
+      let start = offset;
+      if (encoding === 'utf16le' && start % 2) start--;
+
+      const buf = Buffer.alloc(size - start);
+      const fd = fs.openSync(SETUP_LOG, 'r');
+      fs.readSync(fd, buf, 0, buf.length, start);
+      fs.closeSync(fd);
+      offset = size;
+
+      const text = partial + buf.toString(encoding).replace(/^\uFEFF/, '');
+      const lines = text.split(/\r?\n/);
+      partial = lines.pop();
+      lines.forEach((line) => {
+        if (line.trim() && !line.startsWith('*****') && !sender.isDestroyed()) {
+          sender.send('command-output', { line, stream: 'setup' });
+        }
+      });
+    } catch {
+      // log may be locked for a moment; try again next tick
+    }
+  }, 1000);
+
+  return () => clearInterval(timer);
+}
+
+// Run Install-Docker-WSL.ps1 elevated (UAC prompt) and wait for it to finish
+async function runDockerSetup(sender, projectDir) {
+  if (!IS_WINDOWS) {
+    return { success: false, error: 'Automatic setup is only available on Windows. Install Docker Engine + Compose for your OS.' };
+  }
+  const script = getSetupScriptPath();
+  if (!script) return { success: false, error: 'Setup script (Install-Docker-WSL.ps1) not found in the app folder.' };
+
+  const { response } = await dialog.showMessageBox(mainWindow, {
+    type: 'question',
+    buttons: ['Run setup', 'Cancel'],
+    defaultId: 0,
+    cancelId: 1,
+    title: 'Set up Docker',
+    message: 'Install and configure Docker (WSL2 + Debian) on this PC?',
+    detail: 'Windows will ask for administrator permission.\n\n' +
+      'This enables WSL2, installs Debian and Docker Engine (no Docker Desktop), then tests it ' +
+      'with the same commands this app uses. It can take 10-20 minutes and may need a Windows restart ' +
+      '(setup continues automatically after you sign in).\n\nA PowerShell window will show the progress.'
+  });
+  if (response !== 0) return { success: false, cancelled: true, error: 'Setup cancelled' };
+
+  // PowerShell single-quoted strings escape ' as ''
+  const q = (x) => x.replace(/'/g, "''");
+  let fileArgs = `-NoProfile -ExecutionPolicy Bypass -File "${script}" -Distro "${WSL_DISTRO()}"`;
+  if (projectDir) fileArgs += ` -ProjectPath "${projectDir}"`;
+  const psCommand =
+    `try { $p = Start-Process -FilePath powershell.exe -Verb RunAs -PassThru -Wait ` +
+    `-ArgumentList '${q(fileArgs)}'; exit $p.ExitCode } catch { exit 1223 }`;
+
+  const stopTail = tailSetupLog(sender);
+  const code = await new Promise((resolve) => {
+    const child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCommand], {
+      windowsHide: true
+    });
+    child.on('error', () => resolve(-1));
+    child.on('close', (c) => resolve(c));
+  });
+  setTimeout(stopTail, 1500); // pick up the last lines
+
+  // Re-detect which Docker to use now that setup ran
+  composeCmdPromise = null;
+
+  if (code === 0) return { success: true };
+  if (code === 3010) return { success: false, restartRequired: true, error: 'Windows needs a restart. Setup will continue automatically after you sign in.' };
+  if (code === 1223) return { success: false, cancelled: true, error: 'Administrator permission was not granted.' };
+  return { success: false, error: `Setup finished with errors (exit code ${code}). See log: ${SETUP_LOG}` };
+}
+
+ipcMain.handle('docker-check', async () => {
+  composeCmdPromise = null; // re-detect after the check
+  return checkDocker();
+});
+
+ipcMain.handle('docker-setup', (event, projectDir) => runDockerSetup(event.sender, projectDir));
+
+ipcMain.handle('get-docker-engine', async () => {
+  const cmd = await getComposeCommand();
+  return cmd ? { success: true, label: cmd.label, wsl: !!cmd.wsl } : { success: false };
+});
+
 ipcMain.handle('set-active-project', async (event, project) => {
   activeProject = project && project.directory && project.composeFile ? project : null;
   return { success: true };
@@ -389,7 +625,7 @@ ipcMain.handle('docker-logs-follow', async (event, project, service) => {
   }
 
   return new Promise((resolve) => {
-    const child = spawn(cmd.bin, cmd.args, { cwd: cmd.cwd });
+    const child = spawn(cmd.bin, cmd.args, { ...PROC_OPTS, cwd: cmd.cwd });
     const send = (data) => {
       if (logWindow) logWindow.webContents.send('log-data', data.toString());
     };
