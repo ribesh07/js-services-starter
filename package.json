@@ -9,7 +9,7 @@
     "build:win": "electron-builder --win --x64",
     "build:mac": "electron-builder --mac",
     "build:linux": "electron-builder --linux",
-    "build:linux:rpm": "electron-builder --linux rpm",
+    "build:linux:rpm": "electron-builder --linux dir && bash scripts/linux/build-rpm.sh",
     "build:linux:appimage": "electron-builder --linux AppImage",
     "build:win:zip": "electron-builder --win zip --x64"
   },
