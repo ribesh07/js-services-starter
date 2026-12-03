@@ -18,6 +18,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   dockerLogs: (project, service) => ipcRenderer.invoke('docker-logs', project, service),
   dockerLogsFollow: (project, service) => ipcRenderer.invoke('docker-logs-follow', project, service),
   getServices: (project) => ipcRenderer.invoke('get-services', project),
+  getProjectInfo: (project) => ipcRenderer.invoke('get-project-info', project),
+  getServiceLinks: (project) => ipcRenderer.invoke('get-service-links', project),
+  openExternal: (url) => ipcRenderer.invoke('open-external', url),
   // SQL Server .mdf / .ldf files -> <compose folder>/mssql/data
   dbFilesList: (project) => ipcRenderer.invoke('db-files-list', project),
   dbFilesCopy: (project, database, paths) => ipcRenderer.invoke('db-files-copy', project, database, paths),

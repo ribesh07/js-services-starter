@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
 const { execFile, spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
@@ -846,4 +846,62 @@ ipcMain.handle('db-backup', async (event, project, database) => {
   } catch (error) {
     return { success: false, error: error.error || error.message || String(error) };
   }
+});
+
+// ---------------------------------------------------------------------------
+// Project info (which services use which images) and links to running services
+// ---------------------------------------------------------------------------
+
+// { services: [{ name, image }], hasMssql } from the resolved compose file (works while stopped)
+ipcMain.handle('get-project-info', async (event, project) => {
+  try {
+    const result = await runCompose(project, ['config', '--format', 'json']);
+    const cfg = JSON.parse(result.stdout);
+    const services = Object.entries(cfg.services || {}).map(([name, svc]) => ({ name, image: svc.image || '' }));
+    return { success: true, services, hasMssql: services.some(s => /mssql/i.test(s.image)) };
+  } catch (error) {
+    return { success: false, error: error.error || error.message || String(error) };
+  }
+});
+
+// Database / cache images: their ports are not web pages, so they get no browser link
+const NON_WEB_IMAGE_RE = /mssql|postgres|postgis|mysql|mariadb|mongo|redis|valkey|memcached|rabbitmq|elasticsearch|opensearch|cassandra|clickhouse|kafka|zookeeper/i;
+
+// Links for running services: [{ service, port, url }]
+ipcMain.handle('get-service-links', async (event, project) => {
+  try {
+    const result = await runCompose(project, ['ps', '--format', 'json']);
+    const seen = new Set();
+    const links = [];
+    for (const row of parseComposePs(result.stdout)) {
+      if (!/running/i.test(row.State || '') || NON_WEB_IMAGE_RE.test(row.Image || '')) continue;
+      for (const pub of row.Publishers || []) {
+        const port = Number(pub.PublishedPort);
+        if (!port || (pub.Protocol && pub.Protocol !== 'tcp')) continue;
+        const key = `${row.Service}:${port}`;
+        if (seen.has(key)) continue; // same port listed for IPv4 and IPv6
+        seen.add(key);
+        links.push({ service: row.Service, port, url: `http://localhost:${port}` });
+      }
+    }
+    links.sort((a, b) => a.service.localeCompare(b.service) || a.port - b.port);
+    return { success: true, links };
+  } catch (error) {
+    return { success: false, error: error.error || error.message || String(error) };
+  }
+});
+
+// Open a service link in the default browser (local http(s) addresses only)
+ipcMain.handle('open-external', async (event, url) => {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return { success: false, error: 'Invalid URL' };
+  }
+  if (!/^https?:$/.test(parsed.protocol) || !['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)) {
+    return { success: false, error: 'Only local service addresses can be opened' };
+  }
+  await shell.openExternal(parsed.toString());
+  return { success: true };
 });

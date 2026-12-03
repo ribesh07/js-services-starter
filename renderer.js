@@ -34,8 +34,28 @@ const elements = {
   dbLoadBtn: document.getElementById('dbLoadBtn'),
   dbCopyBtn: document.getElementById('dbCopyBtn'),
   dbBackupBtn: document.getElementById('dbBackupBtn'),
-  dbBackupTarget: document.getElementById('dbBackupTarget')
+  dbBackupTarget: document.getElementById('dbBackupTarget'),
+  linksSection: document.getElementById('linksSection'),
+  linksRow: document.getElementById('linksRow'),
+  statusSection: document.getElementById('statusSection'),
+  outputToggleBtn: document.getElementById('outputToggleBtn')
 };
+
+// ---------------------------------------------------------------------------
+// Output panel: hidden until the user opens it, presses Status / View Logs,
+// or an error is shown
+// ---------------------------------------------------------------------------
+function setOutputVisible(visible) {
+  elements.statusSection.classList.toggle('collapsed', !visible);
+  elements.outputToggleBtn.classList.toggle('active', visible);
+  elements.outputToggleBtn.textContent = visible ? '📜 Hide Output' : '📜 Show Output';
+  elements.outputToggleBtn.setAttribute('aria-expanded', String(visible));
+  if (visible) elements.output.scrollTop = elements.output.scrollHeight;
+}
+
+elements.outputToggleBtn.addEventListener('click', () => {
+  setOutputVisible(elements.statusSection.classList.contains('collapsed'));
+});
 
 // ---------------------------------------------------------------------------
 // Output helpers
@@ -45,6 +65,8 @@ function appendOutput(message, type = 'info') {
   const timestamp = new Date().toLocaleTimeString();
   const prefix = type === 'error' ? '❌' : type === 'success' ? '✅' : 'ℹ️';
   const className = type === 'error' ? 'error-msg' : type === 'success' ? 'success-msg' : '';
+
+  if (type === 'error') setOutputVisible(true);
 
   const span = document.createElement('span');
   span.className = className;
@@ -209,8 +231,9 @@ async function applyScan(scan, preferred = {}) {
   fillSelect(elements.envSelect, scan.envFiles, project.envFile, 'None');
   elements.filePickers.style.display = 'grid';
   elements.controls.style.display = 'grid';
-  elements.dbFilesSection.style.display = 'block';
+  elements.dbFilesSection.style.display = 'none';
   resetDbFiles();
+  clearLinks();
 
   appendOutput(`Compose file: ${composeFile}`, 'success');
   appendOutput(project.envFile ? `Env file: ${project.envFile}` : 'Env file: none');
@@ -248,6 +271,7 @@ async function loadServicesInner() {
     });
     elements.serviceSelector.style.display = 'block';
     appendOutput(`Services (${services.length}): ${services.join(', ')}`, 'success');
+    await updateDbSectionVisibility();
   } else {
     elements.serviceSelector.style.display = 'none';
     appendOutput(`Could not read services: ${result.error}`, 'error');
@@ -356,7 +380,8 @@ elements.downBtn.addEventListener('click', () => runAction({
   busyLabel: 'Stopping services...',
   start: 'Stopping services...',
   done: 'Services stopped successfully!',
-  call: () => window.electronAPI.dockerDown(project)
+  call: () => window.electronAPI.dockerDown(project),
+  after: refreshLinks
 }));
 
 elements.restartBtn.addEventListener('click', () => runAction({
@@ -377,7 +402,10 @@ elements.pullBtn.addEventListener('click', () => runAction({
   after: async () => appendOutput('💡 Tip: press Start to recreate services with the new images')
 }));
 
-elements.statusBtn.addEventListener('click', checkStatus);
+elements.statusBtn.addEventListener('click', () => {
+  setOutputVisible(true);
+  return checkStatus();
+});
 
 async function checkStatus() {
   if (!project) return;
@@ -389,6 +417,7 @@ async function checkStatus() {
     if (result.success) {
       appendOutput('Status retrieved:', 'success');
       appendOutput(result.output || 'No containers for this compose project.');
+      await refreshLinks();
     } else {
       appendOutput(`Error: ${result.error}`, 'error');
     }
@@ -400,6 +429,7 @@ async function checkStatus() {
 }
 
 elements.logsBtn.addEventListener('click', () => {
+  setOutputVisible(true);
   const service = elements.serviceSelect.value;
   const serviceText = service ? ` for ${service}` : '';
   return runAction({
@@ -564,6 +594,58 @@ elements.dbCopyBtn.addEventListener('click', async () => {
     endBusy();
   }
 });
+
+// ---------------------------------------------------------------------------
+// Database Files section: only for projects with a SQL Server (mssql) service
+// ---------------------------------------------------------------------------
+async function updateDbSectionVisibility() {
+  if (!project) return;
+  try {
+    const info = await window.electronAPI.getProjectInfo(project);
+    const show = !!(info.success && info.hasMssql);
+    elements.dbFilesSection.style.display = show ? 'block' : 'none';
+    if (!show) resetDbFiles();
+  } catch {
+    elements.dbFilesSection.style.display = 'none';
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Links to running services (opened in the default browser)
+// ---------------------------------------------------------------------------
+function clearLinks() {
+  elements.linksRow.innerHTML = '';
+  elements.linksSection.style.display = 'none';
+}
+
+async function refreshLinks() {
+  if (!project) return clearLinks();
+  let result;
+  try {
+    result = await window.electronAPI.getServiceLinks(project);
+  } catch {
+    return clearLinks();
+  }
+  if (!result.success || result.links.length === 0) return clearLinks();
+
+  elements.linksRow.innerHTML = '';
+  result.links.forEach(link => {
+    const btn = document.createElement('button');
+    btn.className = 'link-btn';
+    btn.title = `Open ${link.url} in your browser`;
+    btn.append(`🌐 ${link.service}`);
+    const port = document.createElement('span');
+    port.className = 'link-port';
+    port.textContent = `:${link.port}`;
+    btn.appendChild(port);
+    btn.addEventListener('click', async () => {
+      const res = await window.electronAPI.openExternal(link.url);
+      if (!res.success) appendOutput(`Could not open ${link.url}: ${res.error}`, 'error');
+    });
+    elements.linksRow.appendChild(btn);
+  });
+  elements.linksSection.style.display = 'block';
+}
 
 // Initial message
 appendOutput('Services initialized.');

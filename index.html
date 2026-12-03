@@ -309,6 +309,58 @@
       margin-bottom: 20px;
     }
 
+    .links-section {
+      background: var(--panel);
+      border: 2px solid var(--border);
+      border-radius: 12px;
+      padding: clamp(14px, 1vw, 20px);
+      margin-bottom: clamp(14px, 1vw, 22px);
+    }
+
+    .links-section h3 {
+      color: #333;
+      font-size: clamp(15px, 1vw, 20px);
+      margin-bottom: 10px;
+    }
+
+    .links-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .link-btn {
+      background: white;
+      color: var(--primary);
+      border: 2px solid var(--primary);
+      text-transform: none;
+      letter-spacing: 0;
+    }
+
+    .link-btn .link-port {
+      opacity: 0.7;
+      font-weight: 500;
+      margin-left: 6px;
+    }
+
+    .links-empty {
+      color: #666;
+      font-size: clamp(12px, 0.8vw, 14px);
+    }
+
+    .status-section.collapsed {
+      display: none;
+    }
+
+    .btn-output {
+      background: #4a5568;
+      color: white;
+    }
+
+    .btn-output.active {
+      background: #1e1e1e;
+    }
+
     .status-section {
       flex: 1;
       display: flex;
@@ -473,6 +525,7 @@
           <span class="dot"></span><span id="dockerBadgeText">Checking Docker...</span>
         </span>
         <button class="btn-setup" id="setupBtn" title="Check Docker and install / configure it if needed">🛠 Check &amp; Setup Docker</button>
+        <button class="btn-output" id="outputToggleBtn" title="Show or hide the output / logs panel" aria-expanded="false" aria-controls="statusSection">📜 Show Output</button>
       </div>
     </div>
 
@@ -528,6 +581,11 @@
       <button class="btn-primary" id="logsBtn">📋 View Logs</button>
     </div>
 
+    <div class="links-section" id="linksSection" style="display:none;">
+      <h3>🔗 Open Services</h3>
+      <div class="links-row" id="linksRow"></div>
+    </div>
+
     <div class="db-files-section" id="dbFilesSection" style="display:none;">
       <h3>🗄️ Database Files (SQL Server)</h3>
       <p class="db-files-hint">
@@ -545,7 +603,7 @@
       </div>
     </div>
 
-    <div class="status-section">
+    <div class="status-section collapsed" id="statusSection">
       <div class="status-header">
         <div class="status-header-left">
           <h2>Output</h2>
